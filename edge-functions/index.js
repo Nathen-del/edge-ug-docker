@@ -1,201 +1,354 @@
 import JSEncrypt from 'jsencrypt'
 
-const Database = {
-    async getObject(key) {
-        const value = await nas.get(key)
-        if (value == null) {
-            return null
-        }
-        return JSON.parse(value)
-    },
-    async setObject(key, value) {
-        if (value == null) {
-            await nas.delete(key)
-        } else {
-            await nas.put(key, JSON.stringify(value))
-        }
+const KV_PREFIX = 'v2'
+const LOGIN_CACHE_TTL = 10 * 60 * 1000
+const TOKEN_CACHE_TTL = 12 * 60 * 60 * 1000
+const REQUEST_TIMEOUT = 15000
+
+/* ------------------------------base uilt ------------------------------ */
+
+const fetchTimeout = (url, init = {}) => {
+    const opts = {...init}
+    if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
+        opts.signal = AbortSignal.timeout(REQUEST_TIMEOUT)
+    }
+    return fetch(url, opts)
+}
+
+const safeJson = async res => {
+    try {
+        return await res.json()
+    } catch {
+        return null
     }
 }
 
-const CookieHelper = {
-    getSetCookieObject(response) {
-        const cookieObject = {}
-        const setCookie = response.headers.getSetCookie()
-        if (setCookie) {
-            for (let cookieStr of setCookie) {
-                const [key, value] = cookieStr.split(';')[0].split('=')
-                cookieObject[key] = value
-            }
+const parseCookies = header => {
+    const out = {}
+    if (!header) return out
+    for (const part of String(header).split(';')) {
+        const i = part.indexOf('=')
+        if (i <= 0) continue
+        const key = part.slice(0, i).trim()
+        let value = part.slice(i + 1).trim()
+        try {
+            value = decodeURIComponent(value)
+        } catch {
         }
-        return cookieObject
-    },
-    getCookieObject(cookieStr) {
-        const cookieObject = {}
-        if (cookieStr == null) {
-            return cookieObject
+        if (key) out[key] = value
+    }
+    return out
+}
+
+const cookieHeader = obj =>
+    Object.entries(obj)
+        .filter(([, value]) => value != null && value !== '')
+        .map(([key, value]) => `${key}=${encodeURIComponent(value)}`)
+        .join('; ')
+
+const setCookiesOf = res => {
+    if (typeof res.headers.getSetCookie === 'function') return res.headers.getSetCookie()
+    const raw = res.headers.get('set-cookie')
+    return raw ? [raw] : []
+}
+
+const pickSetCookie = (list, name) => {
+    for (const line of list) {
+       
+        for (const part of String(line).split(/,(?=\s*[A-Za-z0-9_-]+=)/)) {
+            const first = part.split(';')[0]
+            const i = first.indexOf('=')
+            if (i > 0 && first.slice(0, i).trim() === name) return first.slice(i + 1).trim()
         }
-        const cookieArr = cookieStr.split('; ')
-        for (let cookie of cookieArr) {
-            const cookieObj = cookie.split('=')
-            cookieObject[cookieObj[0]] = decodeURIComponent(cookieObj[1])
-        }
-        return cookieObject
-    },
-    getCookieStr(cookieObject) {
-        const cookieArr = []
-        if (cookieObject) {
-            for (let key of Object.keys(cookieObject)) {
-                cookieArr.push(key + '=' + encodeURIComponent(cookieObject[key]))
-            }
-        }
-        return cookieArr.join('; ')
+    }
+    return null
+}
+
+/* ------------------------------ KV  ------------------------------ */
+
+const resolveKv = env => {
+    if (env && env.nas) return env.nas
+    if (typeof nas !== 'undefined') return nas
+    return null
+}
+
+const kvGet = async (kv, key) => {
+    try {
+        const raw = await kv.get(key)
+        if (raw == null) return null
+        return typeof raw === 'string' ? JSON.parse(raw) : raw
+    } catch (error) {
+        console.log('[kv] get 失败', key, error?.message || error)
+        return null
     }
 }
 
-const getUGreenLink = async ctx => {
-    const config = ctx.config
-    const aliasUrl = new URL('https://api-zh.ugnas.com/api/p2p/v2/ta/nodeInfo/byAlias')
-    const response = await fetch(aliasUrl, {
+const kvPut = async (kv, key, value, ttlSec) => {
+    const raw = JSON.stringify(value)
+    if (ttlSec > 0) {
+        try {
+            await kv.put(key, raw, {expirationTtl: ttlSec})
+            return
+        } catch (error) {
+            // 有些 KV 绑定不认 expirationTtl，退回两参写法
+        }
+    }
+    try {
+        await kv.put(key, raw)
+    } catch (error) {
+        console.log('[kv] put 失败', key, error?.message || error)
+    }
+}
+
+const kvDelete = async (kv, key) => {
+    try {
+        await kv.delete(key)
+    } catch (error) {
+        console.log('[kv] delete 失败', key, error?.message || error)
+    }
+}
+
+/* ------------------------------ UGOS 协议 ------------------------------ */
+
+const rsaEncrypt = (pem, text) => {
+    for (const key of [pem, pem.replace(/RSA PUBLIC KEY/g, 'PUBLIC KEY')]) {
+        try {
+            const encryptor = new JSEncrypt()
+            encryptor.setPublicKey(key)
+            const out = encryptor.encrypt(text)
+            if (out) return out
+        } catch {
+        }
+    }
+    throw new Error('RSA 加密密码失败')
+}
+
+const resolveNode = async alias => {
+    const res = await fetchTimeout('https://api-zh.ugnas.com/api/p2p/v2/ta/nodeInfo/byAlias', {
         method: 'POST',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({alias: config.alias})
+        headers: {'content-type': 'application/json'},
+        body: JSON.stringify({alias})
     })
-    const res = await response.json()
-    return 'https://' + config.alias + '.' + res.data.relayDomain
+    const json = await safeJson(res)
+    if (!json || json.code !== 200 || !json.data?.relayDomain) {
+        throw new Error(`节点解析失败: code=${json?.code ?? res.status} msg=${json?.msg || ''}`)
+    }
+    return {
+        link: `https://${alias}.${json.data.relayDomain}`,
+        dockerDomain: json.data.dockerDomain || ''
+    }
 }
 
-const getPublicKey = async ctx => {
-    const config = ctx.config
-    const url = new URL(ctx.link + '/ugreen/v1/verify/check')
-    const response = await fetch(url, {
+const login = async (link, config) => {
+    // 1. 预检拿 RSA 公钥
+    const check = await fetchTimeout(`${link}/ugreen/v1/verify/check`, {
         method: 'POST',
-        body: JSON.stringify({
-            username: config.username
-        }),
-        headers: {'Content-Type': 'application/json'}
+        headers: {'content-type': 'application/json'},
+        body: JSON.stringify({username: config.username})
     })
-    const base64Str = response.headers.get('x-rsa-token')
-    return atob(base64Str)
-}
+    const rsaB64 = check.headers.get('x-rsa-token')
+    if (!rsaB64) throw new Error(`预检未返回公钥: HTTP ${check.status}`)
 
-const getPassword = async ctx => {
-    const config = ctx.config
-    const encryptor = new JSEncrypt()
-    encryptor.setPublicKey(ctx.publicKey)
-    return encryptor.encrypt(config.password)
-}
-
-const login = async ctx => {
-    const config = ctx.config
-    const url = new URL(ctx.link + '/ugreen/v1/verify/login')
-    const response = await fetch(url, {
+    // 2. 加密密码并登录
+    const password = rsaEncrypt(atob(rsaB64), config.password)
+    const res = await fetchTimeout(`${link}/ugreen/v1/verify/login`, {
         method: 'POST',
+        headers: {'content-type': 'application/json'},
         body: JSON.stringify({
             is_simple: true,
-            keepalive: true,
+            keepalive: false,
             otp: true,
             username: config.username,
-            password: ctx.password
-        }),
-        headers: {'Content-Type': 'application/json'}
+            password
+        })
     })
-    const json = await response.json()
-    return json.data
+    const json = await safeJson(res)
+    if (!json || json.code !== 200 || !json.data?.token) {
+        throw new Error(`登录失败: code=${json?.code ?? res.status} msg=${json?.msg || ''}`)
+    }
+
+    const cookies = setCookiesOf(res)
+    const tokenCookie = pickSetCookie(cookies, 'token')
+    const uidCookie = pickSetCookie(cookies, 'token_uid')
+    return {
+        apiToken: json.data.token,
+        cookie: tokenCookie
+            ? `token=${tokenCookie}; token_uid=${uidCookie || '1000'}`
+            : `token=${json.data.token}; token_uid=1000`,
+        publicKey: json.data.public_key ? atob(json.data.public_key) : '',
+        savedAt: Date.now()
+    }
 }
 
-const getDockerToken = async ctx => {
-    const config = ctx.config
-    const url = new URL(ctx.link + '/ugreen/v1/gateway/proxy/dockerToken')
-    url.searchParams.set('token', ctx.token)
-    url.searchParams.set('port', config.port)
-    const response = await fetch(url)
-    const json = await response.json()
-    return json.data['redirect_url']
+const fetchAuthUrl = async (session, config) => {
+    const url = `${session.link}/ugreen/v1/gateway/proxy/dockerToken`
+        + `?port=${encodeURIComponent(config.port)}&token=${encodeURIComponent(session.apiToken)}`
+    const res = await fetchTimeout(url, {
+        headers: {Cookie: session.cookie, 'Client-Id': 'ugreen-sdk'}
+    })
+    const json = await safeJson(res)
+    if (json?.code === 200 && json.data?.redirect_url) return json.data.redirect_url
+    if (json?.code === 200 && json.data?.token) {
+        const host = `app-${config.port}-${config.alias}.${session.dockerDomain}`
+        return `https://${host}/api/ugreen/auth?token=${encodeURIComponent(json.data.token)}`
+    }
+    throw new Error(`换取一次性令牌失败: code=${json?.code ?? res.status} msg=${json?.msg || ''}`)
 }
 
-const getProxyInfo = async ctx => {
-    const response = await fetch(ctx.dockerToken, {
-        method: 'GET',
-        redirect: 'manual',
-    })
-    const origin = new URL(ctx.dockerToken).origin
-    const cookieObject = CookieHelper.getSetCookieObject(response)
-    const token = cookieObject['ugreen-proxy-token']
-    return {origin, token}
+const exchangeProxyToken = async authUrl => {
+    const origin = new URL(authUrl).origin
+    let url = authUrl
+    for (let hop = 0; hop < 3; hop++) {
+        const res = await fetchTimeout(url, {redirect: 'manual'})
+        const fromCookie = pickSetCookie(setCookiesOf(res), 'ugreen-proxy-token')
+        if (fromCookie) return {origin, token: fromCookie}
+        const html = await res.text().catch(() => '')
+        const matched = html.match(/ugreen-proxy-token=([^;'"\s<&]+)/)
+        if (matched) return {origin, token: decodeURIComponent(matched[1])}
+        const location = res.headers.get('location')
+        if (location && res.status >= 300 && res.status < 400) {
+            url = new URL(location, url).href
+            continue
+        }
+        throw new Error(`认证页未返回代理 token: HTTP ${res.status} ${html.replace(/\s+/g, ' ').slice(0, 100)}`)
+    }
+    throw new Error('认证页重定向次数过多')
 }
 
-const proxy = async (request, origin, token) => {
-    const requestUrl = new URL(request.url)
-    const requestOrigin = requestUrl.origin
-    
-    const target = request.url.replace(requestOrigin, origin)
-    const targetUrl = new URL(target)
-    const targetHeaders = new Headers(request.headers)
-    targetHeaders.set('host', targetUrl.host)
-    
-    const cookieObject = CookieHelper.getCookieObject(request.headers.get('cookie'))
-    cookieObject['ugreen-proxy-token'] = token
-    targetHeaders.set('cookie', CookieHelper.getCookieStr(cookieObject))
-    
-    const response = await fetch(targetUrl, {
-        method: request.method,
-        headers: targetHeaders,
-        body: request.body,
-        redirect: 'manual'
-    })
-    
-    if (Array.from(response.headers.keys()).length === 1) {
-        if (response.headers.get('content-type') === 'text/html; charset=UTF-8') {
-            const clone = response.clone()
-            const html = await clone.text()
-            if (html.includes('https://www.ug.link/errorPage')) {
-                throw new Error('访问错误')
+/* ------------------------------ 反代 ------------------------------ */
+const isGatewayRejection = async res => {
+    if (res.status === 401) return true
+    if (res.status >= 300 && res.status < 400) {
+        const location = res.headers.get('location')
+        if (!location) return false
+        try {
+            const u = new URL(location, 'https://placeholder.invalid')
+            const isUgHost = /(^|\.)ug\.link$/i.test(u.hostname)
+            return isUgHost && /\/desktop|login/i.test(u.pathname + u.hash)
+        } catch {
+            return false
+        }
+    }
+    if (res.status === 200) {
+        const contentType = (res.headers.get('content-type') || '').toLowerCase()
+        const length = Number(res.headers.get('content-length') || 0)
+        if (contentType.includes('text/html') && (!length || length < 8192)) {
+            try {
+                const html = await res.clone().text()
+                return html.includes('ug.link/errorPage')
+            } catch {
             }
         }
     }
-    
-    return response
+    return false
 }
+
+const proxyRequest = async ({request, origin, token, body}) => {
+    const reqUrl = new URL(request.url)
+    const target = new URL(reqUrl.pathname + reqUrl.search, origin)
+    const headers = new Headers(request.headers)
+    headers.set('host', target.host)
+
+    const cookies = parseCookies(headers.get('cookie'))
+    cookies['ugreen-proxy-token'] = token
+    headers.set('cookie', cookieHeader(cookies))
+
+    return fetchTimeout(target, {
+        method: request.method,
+        headers,
+        body: body === undefined ? undefined : body,
+        redirect: 'manual'
+    })
+}
+
+const relayResponse = (upstream, upstreamOrigin, label) => {
+    const headers = new Headers(upstream.headers)
+    const location = headers.get('location')
+    if (location) {
+        try {
+            const u = new URL(location)
+            if (u.origin === upstreamOrigin) headers.set('location', u.pathname + u.search + u.hash)
+        } catch {
+        }
+    }
+    headers.set('x-edge-kv', label)
+    const nullBody = upstream.status === 204 || upstream.status === 205 || upstream.status === 304
+    return new Response(nullBody ? null : upstream.body, {
+        status: upstream.status,
+        statusText: upstream.statusText,
+        headers
+    })
+}
+
+/* ------------------------------ input ------------------------------ */
 
 export async function onRequest(context) {
     const request = context.request
-    const env = context.env
+    const env = context.env || {}
     const config = {
         alias: env.UG_ALIAS,
         username: env.UG_USERNAME,
         password: env.UG_PASSWORD,
         port: env.UG_PORT
     }
-    const ctx = {}
-    const key = config.alias + ':' + config.port
-    try {
-        const cache = await Database.getObject(key)
-        if (cache) {
-            const response = await proxy(request, cache.origin, cache.token)
-            response.headers.set('x-edge-kv', 'hit')
-            return response
-        }
-    } catch (error) {
-        console.log('缓存访问出错')
+    if (!config.alias || !config.username || !config.password || !config.port) {
+        return new Response('环境变量不完整：需要 UG_ALIAS / UG_USERNAME / UG_PASSWORD / UG_PORT', {status: 500})
     }
-    ctx.config = config
+    const kv = resolveKv(env)
+    if (!kv) {
+        return new Response('找不到 KV 绑定：请把 KV 命名空间绑定为 nas', {status: 500})
+    }
+
+    const proxyKey = `${KV_PREFIX}:proxy:${config.alias}:${config.port}`
+    const sessionKey = `${KV_PREFIX}:session:${config.alias}:${config.username}`
+    const hasBody = request.method !== 'GET' && request.method !== 'HEAD'
+    const body = hasBody ? await request.arrayBuffer() : undefined
+
+    // 1. 先试缓存里的代理 token
+    const cached = await kvGet(kv, proxyKey)
+    if (cached?.origin && cached?.token && Date.now() - (cached.savedAt || 0) < TOKEN_CACHE_TTL) {
+        try {
+            const upstream = await proxyRequest({request, origin: cached.origin, token: cached.token, body})
+            if (!(await isGatewayRejection(upstream))) {
+                return relayResponse(upstream, cached.origin, 'hit')
+            }
+            console.log('[ug] 缓存 token 被网关拒绝，删除并重新登录')
+        } catch (error) {
+            console.log('[ug] 缓存 token 请求异常:', error?.message || error)
+        }
+        await kvDelete(kv, proxyKey)
+    }
+
+    // 2. 重新拿 token（优先复用登录态，不行再完整登录）
     try {
-        ctx.link = await getUGreenLink(ctx)
-        ctx.publicKey = await getPublicKey(ctx)
-        ctx.password = await getPassword(ctx)
-        const loginInfo = await login(ctx)
-        ctx.token = loginInfo.token
-        ctx.dockerToken = await getDockerToken(ctx)
-        const proxyInfo = await getProxyInfo(ctx)
-        ctx.proxyOrigin = proxyInfo.origin
-        ctx.proxyToken = proxyInfo.token
-        const response = await proxy(request, ctx.proxyOrigin, ctx.proxyToken)
-        response.headers.set('x-edge-kv', 'miss')
-        await Database.setObject(key, {origin: ctx.proxyOrigin, token: ctx.proxyToken})
-        return response
+        let session = await kvGet(kv, sessionKey)
+        let authUrl = null
+        if (session?.apiToken && session?.link && Date.now() - (session.savedAt || 0) < LOGIN_CACHE_TTL) {
+            try {
+                authUrl = await fetchAuthUrl(session, config)
+            } catch (error) {
+                console.log('[ug] 复用登录态失败:', error?.message || error)
+                session = null
+            }
+        }
+        if (!authUrl) {
+            const node = await resolveNode(config.alias)
+            session = await login(node.link, config)
+            session.link = node.link
+            session.dockerDomain = node.dockerDomain
+            await kvPut(kv, sessionKey, session, Math.floor(LOGIN_CACHE_TTL / 1000))
+            authUrl = await fetchAuthUrl(session, config)
+        }
+
+        const {origin, token} = await exchangeProxyToken(authUrl)
+        const upstream = await proxyRequest({request, origin, token, body})
+        if (await isGatewayRejection(upstream)) {
+            throw new Error(`新 token 仍被网关拒绝（HTTP ${upstream.status}）`)
+        }
+        await kvPut(kv, proxyKey, {origin, token, savedAt: Date.now()}, Math.floor(TOKEN_CACHE_TTL / 1000))
+        return relayResponse(upstream, origin, 'miss')
     } catch (error) {
-        console.log('error', error)
-        return new Response('访问出错', {status: 500})
+        console.log('[ug] 刷新失败:', error?.message || error)
+        return new Response('访问出错：' + (error?.message || '未知错误'), {status: 502})
     }
 }
-

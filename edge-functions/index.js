@@ -1,11 +1,25 @@
 import JSEncrypt from 'jsencrypt'
 
+/**
+ * 绿联 UGOS Docker 端口反代（EdgeOne Pages 版）
+ *
+ * 链路：
+ *   alias -> 节点域名 -> verify/check(RSA 公钥) -> verify/login(api_token + 会话 cookie)
+ *   -> gateway/proxy/dockerToken(一次性 token) -> /api/ugreen/auth?token=... (认证页)
+ *   -> 从认证页 HTML 脚本里取出 ugreen-proxy-token（现在不再走 Set-Cookie 响应头）
+ *   -> 带着它反代目标容器
+ *
+ * KV 结构（前缀 v2，避免读到旧版本写坏的缓存）：
+ *   v2:proxy:{alias}:{port}      { origin, token, savedAt }   代理 token 缓存
+ *   v2:session:{alias}:{user}    { link, dockerDomain, apiToken, cookie, publicKey, savedAt }  登录态缓存
+ */
+
 const KV_PREFIX = 'v2'
 const LOGIN_CACHE_TTL = 10 * 60 * 1000
 const TOKEN_CACHE_TTL = 12 * 60 * 60 * 1000
 const REQUEST_TIMEOUT = 15000
 
-/* ------------------------------base uilt ------------------------------ */
+/* ------------------------------ 基础工具 ------------------------------ */
 
 const fetchTimeout = (url, init = {}) => {
     const opts = {...init}
@@ -54,7 +68,7 @@ const setCookiesOf = res => {
 
 const pickSetCookie = (list, name) => {
     for (const line of list) {
-       
+        // 兜底 get('set-cookie') 可能把多条 cookie 用逗号拼在一起
         for (const part of String(line).split(/,(?=\s*[A-Za-z0-9_-]+=)/)) {
             const first = part.split(';')[0]
             const i = first.indexOf('=')
@@ -64,7 +78,7 @@ const pickSetCookie = (list, name) => {
     return null
 }
 
-/* ------------------------------ KV  ------------------------------ */
+/* ------------------------------ KV 封装 ------------------------------ */
 
 const resolveKv = env => {
     if (env && env.nas) return env.nas
@@ -111,6 +125,7 @@ const kvDelete = async (kv, key) => {
 /* ------------------------------ UGOS 协议 ------------------------------ */
 
 const rsaEncrypt = (pem, text) => {
+    // 绿联下发的 PEM 头写着 BEGIN RSA PUBLIC KEY，内容其实是 SPKI，JSEncrypt 两种都能吃，这里都试一遍
     for (const key of [pem, pem.replace(/RSA PUBLIC KEY/g, 'PUBLIC KEY')]) {
         try {
             const encryptor = new JSEncrypt()
@@ -200,8 +215,10 @@ const exchangeProxyToken = async authUrl => {
     let url = authUrl
     for (let hop = 0; hop < 3; hop++) {
         const res = await fetchTimeout(url, {redirect: 'manual'})
+        // 老版本网关直接 Set-Cookie 下发
         const fromCookie = pickSetCookie(setCookiesOf(res), 'ugreen-proxy-token')
         if (fromCookie) return {origin, token: fromCookie}
+        // 现版本：认证页是 HTML，脚本里 document.cookie = 'ugreen-proxy-token=xxx; ...'
         const html = await res.text().catch(() => '')
         const matched = html.match(/ugreen-proxy-token=([^;'"\s<&]+)/)
         if (matched) return {origin, token: decodeURIComponent(matched[1])}
@@ -216,6 +233,13 @@ const exchangeProxyToken = async authUrl => {
 }
 
 /* ------------------------------ 反代 ------------------------------ */
+
+/**
+ * 判断上游响应是不是网关在说“你这个代理 token 不算数”
+ * 现在网关的拒绝姿势：302 Location: http://{alias}.{relay}.ug.link/desktop/#/login/account
+ * 老姿势：200 的 errorPage HTML（https://www.ug.link/errorPage），现在靠 302 已足够识别。
+ * 注意：EdgeOne 的 Response.clone() 不保证 tee body，别在这里读响应体，会把要返回的 body 吃掉。
+ */
 const isGatewayRejection = async res => {
     if (res.status === 401) return true
     if (res.status >= 300 && res.status < 400) {
@@ -229,17 +253,6 @@ const isGatewayRejection = async res => {
             return false
         }
     }
-    if (res.status === 200) {
-        const contentType = (res.headers.get('content-type') || '').toLowerCase()
-        const length = Number(res.headers.get('content-length') || 0)
-        if (contentType.includes('text/html') && (!length || length < 8192)) {
-            try {
-                const html = await res.clone().text()
-                return html.includes('ug.link/errorPage')
-            } catch {
-            }
-        }
-    }
     return false
 }
 
@@ -248,6 +261,8 @@ const proxyRequest = async ({request, origin, token, body}) => {
     const target = new URL(reqUrl.pathname + reqUrl.search, origin)
     const headers = new Headers(request.headers)
     headers.set('host', target.host)
+    // 让容器直接回明文，避免运行时自动解压后仍把 content-encoding / content-length 原样透传给浏览器
+    headers.set('accept-encoding', 'identity')
 
     const cookies = parseCookies(headers.get('cookie'))
     cookies['ugreen-proxy-token'] = token
@@ -267,11 +282,18 @@ const relayResponse = (upstream, upstreamOrigin, label) => {
     if (location) {
         try {
             const u = new URL(location)
+            // 目标容器自己发的绝对跳转（指向网关域名）改写成相对路径，别把用户甩去 app-xxx.ugdocker.link
             if (u.origin === upstreamOrigin) headers.set('location', u.pathname + u.search + u.hash)
         } catch {
+            // 相对路径，不动
         }
     }
+    // fetch 在边缘运行时会自动解压，上游的 content-encoding / content-length 已经对不上了，
+    // 浏览器按 br/gzip 去解明文 HTML 就是白屏；直接干掉，由运行时重新计算传输长度
+    headers.delete('content-encoding')
+    headers.delete('content-length')
     headers.set('x-edge-kv', label)
+    headers.set('x-edge-upstream', upstreamOrigin)
     const nullBody = upstream.status === 204 || upstream.status === 205 || upstream.status === 304
     return new Response(nullBody ? null : upstream.body, {
         status: upstream.status,
@@ -280,7 +302,7 @@ const relayResponse = (upstream, upstreamOrigin, label) => {
     })
 }
 
-/* ------------------------------ input ------------------------------ */
+/* ------------------------------ 入口 ------------------------------ */
 
 export async function onRequest(context) {
     const request = context.request
